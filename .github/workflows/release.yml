@@ -1,0 +1,121 @@
+# Builds, tests, signs and publishes the app to Google Play when a GitHub release is published.
+#
+# Pre-releases go to the Play "internal" testing track; full releases go to "production".
+# The release tag sets the version: v1.2.3 or v1.2.3-beta.4 (minor, patch < 100; pre-release number < 99).
+#
+# Required repository secrets:
+#   ANDROID_KEYSTORE_BASE64       base64 of the upload keystore (.jks)
+#   ANDROID_KEYSTORE_PASSWORD     keystore password
+#   ANDROID_KEY_ALIAS             key alias inside the keystore
+#   ANDROID_KEY_PASSWORD          key password
+#   PLAY_SERVICE_ACCOUNT_JSON     Google Play service-account JSON key (with release permissions for the app)
+
+name: Release to Google Play
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write # to attach the built bundle/APK to the GitHub release
+
+concurrency:
+  group: play-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PACKAGE_NAME: dev.amit.tvremote
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Derive version from tag
+        id: version
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          if [[ ! "$TAG" =~ ^v?([0-9]+)\.([0-9]+)\.([0-9]+)(-[A-Za-z]+\.?([0-9]+)?)?$ ]]; then
+            echo "::error::Release tag '$TAG' must look like v1.2.3 or v1.2.3-beta.4"
+            exit 1
+          fi
+          major=${BASH_REMATCH[1]}; minor=${BASH_REMATCH[2]}; patch=${BASH_REMATCH[3]}
+          pre=${BASH_REMATCH[4]}; pre_num=${BASH_REMATCH[5]:-0}
+          if (( minor >= 100 || patch >= 100 || pre_num >= 99 )); then
+            echo "::error::minor and patch must be < 100 and the pre-release number < 99"
+            exit 1
+          fi
+          # Pre-releases sort before the final release of the same version (final = 99).
+          suffix=$([[ -n "$pre" ]] && echo "$pre_num" || echo 99)
+          code=$(( ((major * 10000) + (minor * 100) + patch) * 100 + suffix ))
+          name="${TAG#v}"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "Version $name (code $code)"
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: gradle/actions/setup-gradle@v6
+
+      - name: Run unit tests
+        run: ./gradlew testDebugUnitTest --console=plain
+
+      - name: Decode keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [[ -z "$ANDROID_KEYSTORE_BASE64" ]]; then
+            echo "::error::Secret ANDROID_KEYSTORE_BASE64 is not set"
+            exit 1
+          fi
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/upload.jks"
+          echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/upload.jks" >> "$GITHUB_ENV"
+
+      - name: Build signed bundle and APK
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: >
+          ./gradlew bundleRelease assembleRelease --console=plain
+          -PversionCode=${{ steps.version.outputs.code }}
+          -PversionName=${{ steps.version.outputs.name }}
+
+      - name: Write release notes for Play
+        env:
+          NOTES: ${{ github.event.release.body }}
+        run: |
+          mkdir -p whatsnew
+          # Play allows at most 500 characters per language.
+          printf '%s' "${NOTES:-Bug fixes and improvements.}" | head -c 500 > whatsnew/whatsnew-en-US
+
+      - name: Upload to Google Play
+        uses: r0adkll/upload-google-play@v1
+        with:
+          serviceAccountJsonPlainText: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+          packageName: ${{ env.PACKAGE_NAME }}
+          releaseFiles: app/build/outputs/bundle/release/app-release.aab
+          releaseName: ${{ steps.version.outputs.name }}
+          track: ${{ github.event.release.prerelease && 'internal' || 'production' }}
+          status: completed
+          whatsNewDirectory: whatsnew
+
+      - name: Attach bundle and APK to the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+          NAME: ${{ steps.version.outputs.name }}
+        run: |
+          cp app/build/outputs/bundle/release/app-release.aab "aarush-tv-remote-$NAME.aab"
+          cp app/build/outputs/apk/release/app-release.apk "aarush-tv-remote-$NAME.apk"
+          gh release upload "$TAG" "aarush-tv-remote-$NAME.aab" "aarush-tv-remote-$NAME.apk" --clobber
+
+      - name: Remove keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/upload.jks"
