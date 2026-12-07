@@ -62,7 +62,7 @@ class PairingClientTest {
         return ("%02X".format(hash[0].toInt() and 0xFF) + tail) to hash
     }
 
-    @Test fun pairing_succeedsWithCorrectCode() = runBlocking {
+    @Test fun pairing_succeedsWithCorrectCode() = runBlocking<Unit> {
         val received = Collections.synchronizedList(mutableListOf<PairingMessage>())
         val (code, hash) = validCode()
         FakeTlsServer(handler = tvHandshake(received) { m ->
@@ -84,7 +84,7 @@ class PairingClientTest {
         }
     }
 
-    @Test fun pairing_rejectsMistypedCodeWithoutSendingSecret() = runBlocking {
+    @Test fun pairing_rejectsMistypedCodeWithoutSendingSecret() = runBlocking<Unit> {
         val received = Collections.synchronizedList(mutableListOf<PairingMessage>())
         val (code, _) = validCode()
         val wrong = "%02X".format(code.substring(0, 2).toInt(16) xor 0x01) + code.substring(2)
@@ -99,7 +99,7 @@ class PairingClientTest {
         }
     }
 
-    @Test fun pairing_reportsErrorWhenTvRejectsSecret() = runBlocking {
+    @Test fun pairing_reportsErrorWhenTvRejectsSecret() = runBlocking<Unit> {
         val received = Collections.synchronizedList(mutableListOf<PairingMessage>())
         val (code, _) = validCode()
         FakeTlsServer(handler = tvHandshake(received) {

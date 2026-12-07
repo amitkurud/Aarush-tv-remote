@@ -1,0 +1,137 @@
+package dev.amit.tvremote.protocol
+
+import dev.amit.tvremote.proto.Remote.RemoteConfigure
+import dev.amit.tvremote.proto.Remote.RemoteDirection
+import dev.amit.tvremote.proto.Remote.RemoteMessage
+import dev.amit.tvremote.proto.Remote.RemotePingRequest
+import dev.amit.tvremote.proto.Remote.RemoteSetActive
+import dev.amit.tvremote.proto.Remote.RemoteSetVolumeLevel
+import dev.amit.tvremote.proto.Remote.RemoteStart
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLSocket
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Test
+
+class RemoteClientTest {
+    private val identity = FakeTlsServer.clientIdentity
+
+    private class Tv(s: SSLSocket) {
+        private val input = s.inputStream
+        private val out = s.outputStream
+        fun send(m: RemoteMessage) { m.writeDelimitedTo(out); out.flush() }
+        fun read(): RemoteMessage = RemoteMessage.parseDelimitedFrom(input)!!
+
+        /** Runs the TV side of the configure/set-active handshake and returns the client's two replies. */
+        fun handshake(): Pair<RemoteMessage, RemoteMessage> {
+            send(RemoteMessage.newBuilder().setRemoteConfigure(RemoteConfigure.newBuilder().setCode1(639)).build())
+            val conf = read()
+            send(RemoteMessage.newBuilder().setRemoteSetActive(RemoteSetActive.getDefaultInstance()).build())
+            val active = read()
+            return conf to active
+        }
+    }
+
+    private fun client(port: Int) = RemoteClient("127.0.0.1", identity, "Pixel", "Google", port)
+
+    private suspend fun RemoteClient.awaitState(pred: (ConnectionState) -> Boolean) =
+        withTimeout(10_000) { state.first(pred) }
+
+    @Test fun handshake_repliesWith622AndDeviceInfo() = runBlocking<Unit> {
+        val replies = LinkedBlockingQueue<Pair<RemoteMessage, RemoteMessage>>()
+        FakeTlsServer { s -> val tv = Tv(s); replies.put(tv.handshake()); Thread.sleep(500) }.use { server ->
+            val rc = client(server.port)
+            rc.connect()
+            rc.awaitState { it == ConnectionState.Connected }
+            val (conf, active) = replies.poll(5, TimeUnit.SECONDS)!!
+            assertEquals(622, conf.remoteConfigure.code1)
+            assertEquals("Pixel", conf.remoteConfigure.deviceInfo.model)
+            assertEquals("Google", conf.remoteConfigure.deviceInfo.vendor)
+            assertEquals("dev.amit.tvremote", conf.remoteConfigure.deviceInfo.packageName)
+            assertEquals(622, active.remoteSetActive.active)
+            rc.disconnect()
+        }
+    }
+
+    @Test fun ping_isAnsweredWithSameValue() = runBlocking<Unit> {
+        val pong = LinkedBlockingQueue<RemoteMessage>()
+        FakeTlsServer { s ->
+            val tv = Tv(s); tv.handshake()
+            tv.send(RemoteMessage.newBuilder().setRemotePingRequest(RemotePingRequest.newBuilder().setVal1(42).setVal2(7)).build())
+            pong.put(tv.read())
+        }.use { server ->
+            val rc = client(server.port)
+            rc.connect()
+            val reply = pong.poll(5, TimeUnit.SECONDS)
+            assertNotNull(reply)
+            assertEquals(42, reply!!.remotePingResponse.val1)
+            rc.disconnect()
+        }
+    }
+
+    @Test fun sendKey_arrivesAsKeyInject() = runBlocking<Unit> {
+        val keys = LinkedBlockingQueue<RemoteMessage>()
+        FakeTlsServer { s ->
+            val tv = Tv(s); tv.handshake()
+            repeat(3) { keys.put(tv.read()) }
+        }.use { server ->
+            val rc = client(server.port)
+            rc.connect()
+            rc.awaitState { it == ConnectionState.Connected }
+            rc.sendKey(19)
+            rc.sendKey(23, Direction.START_LONG)
+            rc.sendKey(23, Direction.END_LONG)
+            val k1 = keys.poll(5, TimeUnit.SECONDS)!!.remoteKeyInject
+            val k2 = keys.poll(5, TimeUnit.SECONDS)!!.remoteKeyInject
+            val k3 = keys.poll(5, TimeUnit.SECONDS)!!.remoteKeyInject
+            assertEquals(19, k1.keyCode); assertEquals(RemoteDirection.SHORT, k1.direction)
+            assertEquals(23, k2.keyCode); assertEquals(RemoteDirection.START_LONG, k2.direction)
+            assertEquals(RemoteDirection.END_LONG, k3.direction)
+            rc.disconnect()
+        }
+    }
+
+    @Test fun tvStatus_updatesFromVolumeAndStartMessages() = runBlocking<Unit> {
+        FakeTlsServer { s ->
+            val tv = Tv(s); tv.handshake()
+            tv.send(RemoteMessage.newBuilder().setRemoteStart(RemoteStart.newBuilder().setStarted(true)).build())
+            tv.send(RemoteMessage.newBuilder().setRemoteSetVolumeLevel(
+                RemoteSetVolumeLevel.newBuilder().setVolumeLevel(12).setVolumeMax(100).setVolumeMuted(true)).build())
+            Thread.sleep(1000)
+        }.use { server ->
+            val rc = client(server.port)
+            rc.connect()
+            val status = withTimeout(10_000) { rc.tv.first { it.volume != null && it.isOn != null } }
+            assertEquals(TvStatus(isOn = true, volume = 12, volumeMax = 100, muted = true), status)
+            rc.disconnect()
+        }
+    }
+
+    @Test fun rejectedCertificate_meansNeedsPairing() = runBlocking<Unit> {
+        FakeTlsServer(acceptClientCert = false) { }.use { server ->
+            val rc = client(server.port)
+            rc.connect()
+            rc.awaitState { it == ConnectionState.NeedsPairing }
+            rc.disconnect()
+        }
+    }
+
+    @Test fun serverClosing_meansDisconnected() = runBlocking<Unit> {
+        FakeTlsServer { s -> Tv(s).handshake(); Thread.sleep(500) }.use { server ->
+            val rc = client(server.port)
+            rc.connect()
+            rc.awaitState { it == ConnectionState.Connected }
+            rc.awaitState { it == ConnectionState.Disconnected }
+        }
+    }
+
+    @Test fun unreachableHost_meansError() = runBlocking<Unit> {
+        val rc = client(1) // nothing listens on port 1
+        rc.connect()
+        rc.awaitState { it is ConnectionState.Error }
+    }
+}
