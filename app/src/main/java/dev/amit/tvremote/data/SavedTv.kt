@@ -15,3 +15,18 @@ object SavedTvCodec {
 
     private fun clean(s: String) = s.replace(Regex("[\\t\\r\\n]+"), " ").trim()
 }
+
+data class HostChange(val old: String, val updated: SavedTv)
+
+/**
+ * DHCP can give a TV a new address. If exactly one discovered TV has a saved TV's name, a different
+ * address, and that address isn't already saved, the saved TV (and its pairing) follows it.
+ */
+fun reconcileHosts(saved: List<SavedTv>, discovered: List<DiscoveredTv>): List<HostChange> {
+    val savedHosts = saved.map { it.host }.toSet()
+    return saved.mapNotNull { tv ->
+        val match = discovered.filter { it.name == tv.name }.singleOrNull() ?: return@mapNotNull null
+        if (match.host == tv.host || match.host in savedHosts) null
+        else HostChange(old = tv.host, updated = tv.copy(host = match.host))
+    }
+}

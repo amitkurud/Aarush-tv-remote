@@ -16,6 +16,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 
 data class DiscoveredTv(val name: String, val host: String)
 
@@ -33,7 +34,7 @@ class TvDiscovery(private val context: Context) {
         val listener = object : NsdManager.DiscoveryListener {
             override fun onServiceFound(info: NsdServiceInfo) {
                 launch {
-                    val host = resolveMutex.withLock { resolve(info) } ?: return@launch
+                    val host = resolveMutex.withLock { withTimeoutOrNull(RESOLVE_TIMEOUT_MS) { resolve(info) } } ?: return@launch
                     synchronized(found) { found[info.serviceName] = DiscoveredTv(info.serviceName, host) }
                     trySend(synchronized(found) { found.values.toList() })
                 }
@@ -59,6 +60,7 @@ class TvDiscovery(private val context: Context) {
             val executor = Executors.newSingleThreadExecutor()
             val cb = object : NsdManager.ServiceInfoCallback {
                 override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
+                    executor.shutdown() // onServiceInfoCallbackUnregistered never fires after a failed registration
                     if (cont.isActive) cont.resume(null)
                 }
                 override fun onServiceUpdated(serviceInfo: NsdServiceInfo) {
@@ -92,5 +94,7 @@ class TvDiscovery(private val context: Context) {
 
     companion object {
         const val SERVICE_TYPE = "_androidtvremote2._tcp."
+        /** Some devices never answer a resolve; don't let one TV block the others. */
+        private const val RESOLVE_TIMEOUT_MS = 5_000L
     }
 }

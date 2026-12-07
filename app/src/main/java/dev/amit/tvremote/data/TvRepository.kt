@@ -22,6 +22,12 @@ class TvRepository(private val context: Context) {
         prefs[key] = SavedTvCodec.encode(list)
     }
 
+    suspend fun changeHost(change: HostChange) = context.dataStore.edit { prefs ->
+        val list = SavedTvCodec.decode(prefs[key].orEmpty()).map { if (it.host == change.old) change.updated else it }
+        prefs[key] = SavedTvCodec.encode(list)
+        if (prefs[lastKey] == change.old) prefs[lastKey] = change.updated.host
+    }
+
     suspend fun remove(host: String) = context.dataStore.edit { prefs ->
         prefs[key] = SavedTvCodec.encode(SavedTvCodec.decode(prefs[key].orEmpty()).filterNot { it.host == host })
     }

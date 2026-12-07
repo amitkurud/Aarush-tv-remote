@@ -9,6 +9,7 @@ import dev.amit.tvremote.data.IdentityStore
 import dev.amit.tvremote.data.SavedTv
 import dev.amit.tvremote.data.TvDiscovery
 import dev.amit.tvremote.data.TvRepository
+import dev.amit.tvremote.data.reconcileHosts
 import dev.amit.tvremote.protocol.ConnectionState
 import dev.amit.tvremote.protocol.Direction
 import dev.amit.tvremote.protocol.PairingClient
@@ -66,6 +67,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun setDiscovering(on: Boolean) { discovering.value = on }
 
     init {
+        // Keep saved TVs pointing at their current address when DHCP moves them.
+        viewModelScope.launch {
+            discoveredTvs.collect { found -> reconcileHosts(savedTvs.value, found).forEach { repo.changeHost(it) } }
+        }
         // Open straight to the last-used TV if it is still paired.
         viewModelScope.launch {
             val last = repo.lastHost.first() ?: return@launch

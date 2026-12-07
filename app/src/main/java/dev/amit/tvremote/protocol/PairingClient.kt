@@ -31,7 +31,7 @@ class PairingClient(
     private val clientName: String,
     private val port: Int = PAIRING_PORT,
 ) {
-    private var socket: SSLSocket? = null
+    @Volatile private var socket: SSLSocket? = null
 
     suspend fun start() = withContext(Dispatchers.IO) {
         val s = sslContextFor(identity).socketFactory.createSocket() as SSLSocket
@@ -58,11 +58,12 @@ class PairingClient(
     suspend fun finish(code: String): PairingResult = withContext(Dispatchers.IO) {
         val s = socket ?: return@withContext PairingResult.Error("Pairing not started")
         val normalized = PairingSecret.normalizeCode(code) ?: return@withContext PairingResult.InvalidCode
-        val serverKey = s.session.peerCertificates.first().publicKey as RSAPublicKey
-        val clientKey = identity.certificate.publicKey as RSAPublicKey
-        val secret = PairingSecret.compute(clientKey, serverKey, normalized)
-            ?: return@withContext PairingResult.InvalidCode
         try {
+            val serverKey = s.session.peerCertificates.first().publicKey as? RSAPublicKey
+                ?: return@withContext PairingResult.Error("TV uses an unsupported certificate type")
+            val clientKey = identity.certificate.publicKey as RSAPublicKey
+            val secret = PairingSecret.compute(clientKey, serverKey, normalized)
+                ?: return@withContext PairingResult.InvalidCode
             val reply = exchange(base().setSecret(Secret.newBuilder().setSecret(ByteString.copyFrom(secret))))
             if (reply.hasSecretAck()) PairingResult.Success else PairingResult.Error("TV did not acknowledge the code")
         } catch (e: IOException) {

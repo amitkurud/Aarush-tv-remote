@@ -18,6 +18,8 @@ import org.junit.Assert.assertNotNull
 import org.junit.Test
 
 class RemoteClientTest {
+    @get:org.junit.Rule val timeout: org.junit.rules.Timeout = org.junit.rules.Timeout.seconds(20)
+
     private val identity = FakeTlsServer.clientIdentity
 
     private class Tv(s: SSLSocket) {
@@ -27,8 +29,8 @@ class RemoteClientTest {
         fun read(): RemoteMessage = RemoteMessage.parseDelimitedFrom(input)!!
 
         /** Runs the TV side of the configure/set-active handshake and returns the client's two replies. */
-        fun handshake(): Pair<RemoteMessage, RemoteMessage> {
-            send(RemoteMessage.newBuilder().setRemoteConfigure(RemoteConfigure.newBuilder().setCode1(639)).build())
+        fun handshake(tvFeatures: Int = 639): Pair<RemoteMessage, RemoteMessage> {
+            send(RemoteMessage.newBuilder().setRemoteConfigure(RemoteConfigure.newBuilder().setCode1(tvFeatures)).build())
             val conf = read()
             send(RemoteMessage.newBuilder().setRemoteSetActive(RemoteSetActive.getDefaultInstance()).build())
             val active = read()
@@ -36,24 +38,38 @@ class RemoteClientTest {
         }
     }
 
-    private fun client(port: Int) = RemoteClient("127.0.0.1", identity, "Pixel", "Google", port)
+    private fun client(port: Int, readTimeoutMs: Int = 20_000) =
+        RemoteClient("127.0.0.1", identity, "Pixel", "Google", port, readTimeoutMs)
 
     private suspend fun RemoteClient.awaitState(pred: (ConnectionState) -> Boolean) =
         withTimeout(10_000) { state.first(pred) }
 
-    @Test fun handshake_repliesWith622AndDeviceInfo() = runBlocking<Unit> {
+    @Test fun handshake_negotiatesFeaturesAndSendsDeviceInfo() = runBlocking<Unit> {
         val replies = LinkedBlockingQueue<Pair<RemoteMessage, RemoteMessage>>()
         FakeTlsServer { s -> val tv = Tv(s); replies.put(tv.handshake()); Thread.sleep(500) }.use { server ->
             val rc = client(server.port)
             rc.connect()
             rc.awaitState { it == ConnectionState.Connected }
             val (conf, active) = replies.poll(5, TimeUnit.SECONDS)!!
-            assertEquals(622, conf.remoteConfigure.code1)
+            // ours = PING|KEY|POWER|VOLUME|APP_LINK = 611; TV offers 639 (bits 0-6 + 9) → 611
+            assertEquals(611, conf.remoteConfigure.code1)
             assertEquals("Pixel", conf.remoteConfigure.deviceInfo.model)
             assertEquals("Google", conf.remoteConfigure.deviceInfo.vendor)
             assertEquals("dev.amit.tvremote", conf.remoteConfigure.deviceInfo.packageName)
-            assertEquals(622, active.remoteSetActive.active)
+            assertEquals(611, active.remoteSetActive.active)
             rc.disconnect()
+        }
+    }
+
+    @Test fun handshake_dropsFeaturesTheTvLacks() = runBlocking<Unit> {
+        val replies = LinkedBlockingQueue<Pair<RemoteMessage, RemoteMessage>>()
+        FakeTlsServer { s -> replies.put(Tv(s).handshake(tvFeatures = 1 or 2)); Thread.sleep(300) }.use { server ->
+            val rc = client(server.port)
+            rc.connect()
+            val (conf, active) = replies.poll(5, TimeUnit.SECONDS)!!
+            assertEquals(3, conf.remoteConfigure.code1)
+            assertEquals(3, active.remoteSetActive.active)
+            rc.close()
         }
     }
 
@@ -112,10 +128,16 @@ class RemoteClientTest {
     }
 
     @Test fun rejectedCertificate_meansNeedsPairing() = runBlocking<Unit> {
-        FakeTlsServer(acceptClientCert = false) { }.use { server ->
+        // Depending on timing the rejection shows as a certificate alert (conclusive at once) or as a
+        // broken pipe (conclusive after 3 in a row); either way at most 3 attempts reach NeedsPairing.
+        FakeTlsServer(acceptClientCert = false, connections = 3) { }.use { server ->
             val rc = client(server.port)
-            rc.connect()
-            rc.awaitState { it == ConnectionState.NeedsPairing }
+            for (attempt in 1..3) {
+                rc.connect()
+                val s = withTimeout(5_000) { rc.state.first { it != ConnectionState.Connecting } }
+                if (s == ConnectionState.NeedsPairing) break
+            }
+            assertEquals(ConnectionState.NeedsPairing, rc.state.value)
             rc.disconnect()
         }
     }
@@ -133,5 +155,105 @@ class RemoteClientTest {
         val rc = client(1) // nothing listens on port 1
         rc.connect()
         rc.awaitState { it is ConnectionState.Error }
+    }
+
+    @Test fun silentTv_isDetectedByReadTimeout() = runBlocking<Unit> {
+        FakeTlsServer { s -> Tv(s).handshake(); runCatching { Thread.sleep(15_000) } }.use { server ->
+            val rc = client(server.port, readTimeoutMs = 500)
+            rc.connect()
+            rc.awaitState { it == ConnectionState.Connected }
+            withTimeout(3_000) { rc.state.first { it == ConnectionState.Disconnected } }
+            rc.close()
+        }
+    }
+
+    @Test fun tvStallingDuringTlsHandshake_doesNotHangConnect() = runBlocking<Unit> {
+        java.net.ServerSocket(0).use { plain ->
+            // Accepts TCP but never speaks TLS.
+            Thread { runCatching { plain.accept().also { Thread.sleep(5_000) } } }.apply { isDaemon = true }.start()
+            val rc = client(plain.localPort, readTimeoutMs = 500)
+            withTimeout(3_000) { rc.connect() }
+            assert(rc.state.value != ConnectionState.Connected && rc.state.value != ConnectionState.Connecting)
+            rc.close()
+        }
+    }
+
+    @Test fun writeFailure_doesNotCrashTheProcess() = runBlocking<Unit> {
+        val uncaught = java.util.concurrent.atomic.AtomicReference<Throwable?>()
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { _, e -> uncaught.compareAndSet(null, e) }
+        try {
+            FakeTlsServer(connections = 15) { s ->
+                val tv = Tv(s); tv.handshake()
+                runCatching { while (true) tv.read() }
+            }.use { server ->
+                val rc = client(server.port)
+                repeat(15) {
+                    rc.connect()
+                    rc.awaitState { it == ConnectionState.Connected }
+                    val spam = Thread { repeat(2_000) { rc.sendKey(19) } }.apply { start() }
+                    Thread.sleep(2)
+                    rc.disconnect() // closes the socket while the writer is mid-write
+                    spam.join()
+                }
+                Thread.sleep(300)
+                rc.close()
+            }
+            assertEquals(null, uncaught.get())
+        } finally {
+            Thread.setDefaultUncaughtExceptionHandler(previous)
+        }
+    }
+
+    @Test fun close_flushesPendingKeysBeforeClosingSocket() = runBlocking<Unit> {
+        val keys = LinkedBlockingQueue<RemoteMessage>()
+        FakeTlsServer { s ->
+            val tv = Tv(s); tv.handshake()
+            runCatching { while (true) keys.put(tv.read()) }
+        }.use { server ->
+            val rc = client(server.port)
+            rc.connect()
+            rc.awaitState { it == ConnectionState.Connected }
+            rc.sendKey(20, Direction.END_LONG)
+            rc.close()
+            val m = keys.poll(3, TimeUnit.SECONDS)
+            assertNotNull(m)
+            assertEquals(RemoteDirection.END_LONG, m!!.remoteKeyInject.direction)
+        }
+    }
+
+    @Test fun singleDropBeforeFirstMessage_isJustDisconnected() = runBlocking<Unit> {
+        FakeTlsServer { s -> s.close() }.use { server ->
+            val rc = client(server.port)
+            rc.connect()
+            val end = withTimeout(5_000) { rc.state.first { it != ConnectionState.Connecting } }
+            assertEquals(ConnectionState.Disconnected, end)
+            rc.close()
+        }
+    }
+
+    @Test fun repeatedDropsBeforeFirstMessage_meanNeedsPairing() = runBlocking<Unit> {
+        FakeTlsServer(connections = 3) { s -> s.close() }.use { server ->
+            val rc = client(server.port)
+            repeat(3) {
+                rc.connect()
+                withTimeout(5_000) { rc.state.first { it == ConnectionState.Disconnected || it == ConnectionState.NeedsPairing } }
+            }
+            assertEquals(ConnectionState.NeedsPairing, rc.state.value)
+            rc.close()
+        }
+    }
+
+    @Test fun reconnect_oldSessionDoesNotKillNewOne() = runBlocking<Unit> {
+        FakeTlsServer(connections = 2) { s -> Tv(s).handshake(); runCatching { Thread.sleep(3_000) } }.use { server ->
+            val rc = client(server.port)
+            rc.connect()
+            rc.awaitState { it == ConnectionState.Connected }
+            rc.connect() // reconnect immediately
+            rc.awaitState { it == ConnectionState.Connected }
+            Thread.sleep(700)
+            assertEquals(ConnectionState.Connected, rc.state.value)
+            rc.close()
+        }
     }
 }

@@ -112,4 +112,22 @@ class PairingClientTest {
             assertTrue(result is PairingResult.Error)
         }
     }
+
+    @Test fun pairing_withNonRsaTvCertificate_reportsErrorInsteadOfThrowing() = runBlocking<Unit> {
+        val kp = java.security.KeyPairGenerator.getInstance("EC").apply { initialize(256) }.generateKeyPair()
+        val name = org.bouncycastle.asn1.x500.X500Name("CN=ec-tv")
+        val now = System.currentTimeMillis()
+        val cert = org.bouncycastle.cert.jcajce.JcaX509CertificateConverter().getCertificate(
+            org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder(name, java.math.BigInteger.ONE,
+                java.util.Date(now - 60_000), java.util.Date(now + 86_400_000), name, kp.public)
+                .build(org.bouncycastle.operator.jcajce.JcaContentSignerBuilder("SHA256withECDSA").build(kp.private)))
+        val received = Collections.synchronizedList(mutableListOf<PairingMessage>())
+        FakeTlsServer(identity = ClientIdentity(kp, cert), handler = tvHandshake(received) { ok().build() }).use { server ->
+            val pc = PairingClient("127.0.0.1", client, "Test Phone", server.port)
+            pc.start()
+            val result = pc.finish("ABCDEF")
+            pc.close()
+            assertTrue(result is PairingResult.Error)
+        }
+    }
 }

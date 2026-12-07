@@ -15,6 +15,7 @@ import javax.net.ssl.TrustManager
 class FakeTlsServer(
     val identity: ClientIdentity = serverIdentity,
     private val acceptClientCert: Boolean = true,
+    private val connections: Int = 1,
     private val handler: (SSLSocket) -> Unit,
 ) : AutoCloseable {
     private val serverSocket: SSLServerSocket
@@ -36,13 +37,18 @@ class FakeTlsServer(
         }
         Thread {
             try {
-                (serverSocket.accept() as SSLSocket).use { s ->
-                    s.startHandshake()
-                    clientCertificate = s.session.peerCertificates.first() as X509Certificate
-                    handler(s)
+                repeat(connections) {
+                    try {
+                        (serverSocket.accept() as SSLSocket).use { s ->
+                            s.startHandshake()
+                            clientCertificate = s.session.peerCertificates.first() as X509Certificate
+                            handler(s)
+                        }
+                    } catch (t: Throwable) {
+                        failure = t
+                        if (serverSocket.isClosed) return@Thread
+                    }
                 }
-            } catch (t: Throwable) {
-                failure = t
             } finally {
                 done.countDown()
             }

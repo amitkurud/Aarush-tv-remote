@@ -75,4 +75,16 @@ class CryptoTest {
     @Test fun sslContext_isCreated() {
         assertNotNull(sslContextFor(client).socketFactory)
     }
+
+    /** Vector computed with androidtvremote2 0.3.3's own _int_to_bytes + SHA-256 (reference implementation). */
+    @Test fun compute_matchesReferenceImplementationVector() {
+        val kf = java.security.KeyFactory.getInstance("RSA")
+        fun key(hex: String) = kf.generatePublic(
+            java.security.spec.RSAPublicKeySpec(BigInteger(hex, 16), BigInteger.valueOf(65537))) as RSAPublicKey
+        val client = key("C3" + "5A".repeat(254) + "E1")
+        val server = key("7F" + "A5".repeat(254) + "3B")
+        val expected = "b68ae3134efa4b54c9fe5db95ebcc12ee885fdd3da843ebc11da332b1c9d75bd"
+        val secret = PairingSecret.compute(client, server, "b61f2e")
+        assertEquals(expected, secret!!.joinToString("") { "%02x".format(it) })
+    }
 }

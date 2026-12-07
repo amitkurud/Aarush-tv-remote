@@ -9,20 +9,22 @@ import dev.amit.tvremote.proto.Remote.RemotePingResponse
 import dev.amit.tvremote.proto.Remote.RemoteSetActive
 import java.io.IOException
 import java.net.InetSocketAddress
-import javax.net.ssl.SSLException
+import java.net.SocketTimeoutException
 import javax.net.ssl.SSLSocket
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 sealed interface ConnectionState {
     data object Disconnected : ConnectionState
@@ -46,13 +48,17 @@ enum class Direction(internal val proto: RemoteDirection) {
     END_LONG(RemoteDirection.END_LONG),
 }
 
-/** Controls a paired TV over port 6466. One instance is one connection attempt; call [connect] again to retry. */
+/**
+ * Controls a paired TV over port 6466. Call [connect] to (re)connect; progress is reported via [state].
+ * Each connection is an independent [Session], so a dying old session can never disturb a newer one.
+ */
 class RemoteClient(
     private val host: String,
     private val identity: ClientIdentity,
     private val deviceModel: String,
     private val deviceVendor: String,
     private val port: Int = REMOTE_PORT,
+    private val readTimeoutMs: Int = READ_TIMEOUT_MS,
 ) {
     private val _state = MutableStateFlow<ConnectionState>(ConnectionState.Disconnected)
     val state: StateFlow<ConnectionState> = _state.asStateFlow()
@@ -60,104 +66,170 @@ class RemoteClient(
     private val _tv = MutableStateFlow(TvStatus())
     val tv: StateFlow<TvStatus> = _tv.asStateFlow()
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var session: Job? = null
-    @Volatile private var socket: SSLSocket? = null
-    @Volatile private var outbox = Channel<RemoteMessage>(Channel.UNLIMITED)
+    // Socket errors are handled where they occur; this is a backstop so nothing can crash the app.
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, _ -> })
 
-    /** Opens the connection. Returns once the TLS handshake is done or has failed; progress is reported via [state]. */
+    private class Session(val socket: SSLSocket) {
+        val outbox = Channel<RemoteMessage>(Channel.UNLIMITED)
+        @Volatile var features = OUR_FEATURES
+        @Volatile var reader: Job? = null
+        @Volatile var writer: Job? = null
+    }
+
+    @Volatile private var current: Session? = null
+    @Volatile private var pendingSocket: SSLSocket? = null
+
+    /** Consecutive connections that died before the TV sent anything; repeated, they mean we're not paired. */
+    @Volatile private var suspectedRejections = 0
+
     suspend fun connect() {
         disconnect()
         _state.value = ConnectionState.Connecting
-        val s = withContext(Dispatchers.IO) {
-            val sock = sslContextFor(identity).socketFactory.createSocket() as SSLSocket
-            socket = sock
-            try {
-                sock.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
-                sock.tcpNoDelay = true
-            } catch (e: IOException) {
-                closeSocket(); _state.value = ConnectionState.Error(e.message ?: "Can't reach TV")
-                return@withContext null
-            }
-            try {
-                sock.startHandshake()
-                sock
-            } catch (e: IOException) {
-                // The TV is reachable but refused TLS: it rejects certificates it hasn't paired with,
-                // which can surface as an SSL alert or as a reset/broken pipe mid-handshake.
-                closeSocket(); _state.value = ConnectionState.NeedsPairing
-                null
-            }
-        } ?: return
+        val sock = sslContextFor(identity).socketFactory.createSocket() as SSLSocket
+        pendingSocket = sock
+        val outcome = try {
+            scope.async { openSocket(sock) }.await()
+        } catch (e: CancellationException) {
+            closeQuietly(sock)
+            throw e
+        } finally {
+            if (pendingSocket === sock) pendingSocket = null
+        }
+        if (outcome != null) {
+            closeQuietly(sock)
+            _state.value = outcome
+            return
+        }
+        startSession(Session(sock))
+    }
 
-        val box = Channel<RemoteMessage>(Channel.UNLIMITED).also { outbox = it }
-        session = scope.launch {
-            val writer = launch {
-                for (m in box) {
-                    m.writeDelimitedTo(s.outputStream)
-                    s.outputStream.flush()
+    /** Connects TCP + TLS. Returns null on success, or the state describing the failure. */
+    private fun openSocket(sock: SSLSocket): ConnectionState? {
+        try {
+            sock.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
+            sock.tcpNoDelay = true
+            sock.soTimeout = readTimeoutMs // also bounds a TV that stalls mid-handshake
+        } catch (e: IOException) {
+            return ConnectionState.Error(e.message ?: "Can't reach TV")
+        }
+        return try {
+            sock.startHandshake()
+            null
+        } catch (e: SocketTimeoutException) {
+            ConnectionState.Error("TV is not responding")
+        } catch (e: IOException) {
+            failedBeforeFirstMessage(e)
+        }
+    }
+
+    private fun startSession(session: Session) {
+        current = session
+        session.writer = scope.launch {
+            try {
+                for (m in session.outbox) {
+                    m.writeDelimitedTo(session.socket.outputStream)
+                    session.socket.outputStream.flush()
                 }
+            } catch (e: IOException) {
+                closeQuietly(session.socket) // the reader notices and reports the disconnect
             }
+        }
+        session.reader = scope.launch {
             var receivedAny = false
+            var end: ConnectionState = ConnectionState.Disconnected
             try {
                 while (true) {
-                    val msg = RemoteMessage.parseDelimitedFrom(s.inputStream) ?: break
-                    receivedAny = true
-                    handle(msg)
+                    val msg = RemoteMessage.parseDelimitedFrom(session.socket.inputStream) ?: break
+                    if (!receivedAny) {
+                        receivedAny = true
+                        suspectedRejections = 0
+                    }
+                    handle(session, msg)
                 }
-                _state.value = ConnectionState.Disconnected
+                if (!receivedAny) end = failedBeforeFirstMessage(null)
+            } catch (e: SocketTimeoutException) {
+                end = ConnectionState.Disconnected // no ping for too long: the TV is gone
             } catch (e: IOException) {
-                // A TV that has forgotten us rejects the certificate; with TLS 1.3 this surfaces on the
-                // first read (and protobuf wraps the SSLException).
-                _state.value = if (!receivedAny && e.isTlsFailure()) ConnectionState.NeedsPairing
-                else ConnectionState.Disconnected
+                // With TLS 1.3 a TV rejecting our certificate surfaces here, on the first read.
+                if (!receivedAny) end = failedBeforeFirstMessage(e)
             } finally {
-                writer.cancel()
-                box.close()
-                closeSocket()
+                session.outbox.close()
+                session.writer?.cancel()
+                closeQuietly(session.socket)
+                if (current === session) {
+                    current = null
+                    _state.value = end
+                }
             }
         }
     }
 
+    /**
+     * A connection that ends before the TV says anything is how an unpaired client is turned away.
+     * An explicit certificate alert is conclusive; otherwise (resets, EOF, which flaky Wi‑Fi also
+     * produces) we only conclude it after [REJECTIONS_BEFORE_REPAIR] in a row.
+     */
+    private fun failedBeforeFirstMessage(e: IOException?): ConnectionState {
+        val certAlert = generateSequence(e as Throwable?) { it.cause }
+            .any { it.message?.contains("certificate", ignoreCase = true) == true }
+        suspectedRejections++
+        return if (certAlert || suspectedRejections >= REJECTIONS_BEFORE_REPAIR) {
+            suspectedRejections = 0
+            ConnectionState.NeedsPairing
+        } else {
+            ConnectionState.Disconnected
+        }
+    }
+
     fun sendKey(keyCode: Int, direction: Direction = Direction.SHORT) {
-        outbox.trySend(RemoteMessage.newBuilder()
+        current?.outbox?.trySend(RemoteMessage.newBuilder()
             .setRemoteKeyInject(RemoteKeyInject.newBuilder().setKeyCode(keyCode).setDirection(direction.proto))
             .build())
     }
 
+    /**
+     * Ends the connection. Messages already queued (e.g. an END_LONG for a held key) are still
+     * written, for up to [DRAIN_TIMEOUT_MS], before the socket is closed.
+     */
     fun disconnect() {
-        val wasActive = session != null || socket != null
-        session?.cancel()
-        session = null
-        closeSocket()
-        if (wasActive) _state.value = ConnectionState.Disconnected
+        pendingSocket?.let { closeQuietly(it) }
+        pendingSocket = null
+        val session = current ?: return
+        current = null
+        _state.value = ConnectionState.Disconnected
+        session.outbox.close()
+        scope.launch {
+            withTimeoutOrNull(DRAIN_TIMEOUT_MS) { session.writer?.join() }
+            closeQuietly(session.socket)
+            session.reader?.cancel()
+        }
     }
 
     /** Releases the client for good. */
-    fun close() {
-        disconnect()
-        scope.cancel()
-    }
+    fun close() = disconnect()
 
-    private fun handle(msg: RemoteMessage) {
+    private fun handle(session: Session, msg: RemoteMessage) {
+        fun reply(m: RemoteMessage.Builder) { session.outbox.trySend(m.build()) }
         when {
-            msg.hasRemoteConfigure() -> send(RemoteMessage.newBuilder().setRemoteConfigure(
+            msg.hasRemoteConfigure() -> {
+                session.features = OUR_FEATURES and msg.remoteConfigure.code1
+                reply(RemoteMessage.newBuilder().setRemoteConfigure(
                 RemoteConfigure.newBuilder()
-                    .setCode1(ACTIVE_CODE)
+                    .setCode1(session.features)
                     .setDeviceInfo(RemoteDeviceInfo.newBuilder()
                         .setModel(deviceModel)
                         .setVendor(deviceVendor)
                         .setUnknown1(1)
                         .setUnknown2("1")
                         .setPackageName(PACKAGE_NAME)
-                        .setAppVersion(APP_VERSION))).build())
-            msg.hasRemoteSetActive() -> {
-                send(RemoteMessage.newBuilder()
-                    .setRemoteSetActive(RemoteSetActive.newBuilder().setActive(ACTIVE_CODE)).build())
-                _state.value = ConnectionState.Connected
+                        .setAppVersion(APP_VERSION))))
             }
-            msg.hasRemotePingRequest() -> send(RemoteMessage.newBuilder()
-                .setRemotePingResponse(RemotePingResponse.newBuilder().setVal1(msg.remotePingRequest.val1)).build())
+            msg.hasRemoteSetActive() -> {
+                reply(RemoteMessage.newBuilder().setRemoteSetActive(RemoteSetActive.newBuilder().setActive(session.features)))
+                if (current === session) _state.value = ConnectionState.Connected
+            }
+            msg.hasRemotePingRequest() -> reply(RemoteMessage.newBuilder()
+                .setRemotePingResponse(RemotePingResponse.newBuilder().setVal1(msg.remotePingRequest.val1)))
             msg.hasRemoteStart() -> _tv.update { it.copy(isOn = msg.remoteStart.started) }
             msg.hasRemoteSetVolumeLevel() -> msg.remoteSetVolumeLevel.let { v ->
                 _tv.update { it.copy(volume = v.volumeLevel, volumeMax = v.volumeMax, muted = v.volumeMuted) }
@@ -165,23 +237,23 @@ class RemoteClient(
         }
     }
 
-    private fun send(m: RemoteMessage) {
-        outbox.trySend(m)
+    private fun closeQuietly(s: SSLSocket) {
+        runCatching { s.close() }
     }
-
-    private fun closeSocket() {
-        runCatching { socket?.close() }
-        socket = null
-    }
-
-    private fun Throwable.isTlsFailure(): Boolean =
-        generateSequence(this) { it.cause }.any { it is SSLException }
 
     companion object {
         const val REMOTE_PORT = 6466
-        private const val ACTIVE_CODE = 622
+        /** The TV pings about every 5 s, so 20 s of silence means the connection is dead. */
+        const val READ_TIMEOUT_MS = 20_000
+        private const val CONNECT_TIMEOUT_MS = 5_000
+        private const val DRAIN_TIMEOUT_MS = 300L
+        private const val REJECTIONS_BEFORE_REPAIR = 3
+        /**
+         * Feature bits we support, negotiated (AND) with the TV's in RemoteConfigure.code1:
+         * PING 1, KEY 2, POWER 32, VOLUME 64, APP_LINK 512. IME (4) and VOICE (8) are not implemented.
+         */
+        private const val OUR_FEATURES = 1 or 2 or 32 or 64 or 512
         private const val PACKAGE_NAME = "dev.amit.tvremote"
         private const val APP_VERSION = "1.0.0"
-        private const val CONNECT_TIMEOUT_MS = 5_000
     }
 }
