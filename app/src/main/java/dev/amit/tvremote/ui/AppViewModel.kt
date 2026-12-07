@@ -20,12 +20,13 @@ import java.io.IOException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
@@ -60,11 +61,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         repo.savedTvs.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     private val discovering = MutableStateFlow(false)
-    val discoveredTvs: StateFlow<List<DiscoveredTv>> = discovering
-        .flatMapLatest { on -> if (on) discovery.discover() else flowOf(emptyList()) }
+    private val _discoveryFailed = MutableStateFlow(false)
+    /** True when the phone couldn't start searching the network (adding by IP still works). */
+    val discoveryFailed: StateFlow<Boolean> = _discoveryFailed.asStateFlow()
+    private val discoveryRestarts = MutableStateFlow(0)
+
+    val discoveredTvs: StateFlow<List<DiscoveredTv>> = combine(discovering, discoveryRestarts) { on, _ -> on }
+        .flatMapLatest { on ->
+            if (!on) flowOf(emptyList())
+            else discovery.discover()
+                .onStart { _discoveryFailed.value = false }
+                .catch { _discoveryFailed.value = true; emit(emptyList()) }
+        }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     fun setDiscovering(on: Boolean) { discovering.value = on }
+    fun retryDiscovery() { discoveryRestarts.value++ }
 
     init {
         // Keep saved TVs pointing at their current address when DHCP moves them.
@@ -100,9 +112,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val pairing: StateFlow<PairingUi> = _pairing.asStateFlow()
     private var pairingClient: PairingClient? = null
     private var pairingJob: Job? = null
+    private var pairingHost: String? = null
+
+    /** Starts pairing unless it is already under way for this TV (e.g. after the Activity is recreated). */
+    fun ensurePairing(tv: SavedTv) {
+        if (pairingHost == tv.host && pairingClient != null && _pairing.value !is PairingUi.Failed) return
+        startPairing(tv)
+    }
 
     fun startPairing(tv: SavedTv) {
         cancelPairing()
+        pairingHost = tv.host
         _pairing.value = PairingUi.Connecting
         pairingJob = viewModelScope.launch {
             val client = PairingClient(tv.host, identities.get(), Build.MODEL)
@@ -118,23 +138,35 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun submitCode(tv: SavedTv, code: String) {
         val client = pairingClient ?: return
+        if (_pairing.value != PairingUi.AwaitingCode && _pairing.value != PairingUi.InvalidCode) return
         _pairing.value = PairingUi.Submitting
         viewModelScope.launch {
             when (val r = client.finish(code)) {
                 PairingResult.Success -> {
                     client.close()
                     pairingClient = null
+                    pairingHost = null
                     val paired = tv.copy(paired = true)
                     repo.upsert(paired)
                     _screen.value = Screen.Remote(paired)
                 }
-                PairingResult.InvalidCode -> _pairing.value = PairingUi.InvalidCode
+                PairingResult.InvalidCode -> {
+                    if (!client.isOpen) {
+                        // The TV rejected the code and ended the session: get a fresh code on screen.
+                        startPairing(tv)
+                        pairingJob?.join()
+                    }
+                    if (_pairing.value == PairingUi.AwaitingCode || _pairing.value == PairingUi.Submitting) {
+                        _pairing.value = PairingUi.InvalidCode
+                    }
+                }
                 is PairingResult.Error -> _pairing.value = PairingUi.Failed(r.message)
             }
         }
     }
 
     private fun cancelPairing() {
+        pairingHost = null
         pairingJob?.cancel()
         pairingClient?.close()
         pairingClient = null
@@ -154,6 +186,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** Connects to [tv] and keeps reconnecting with backoff until [stopRemote]. */
     fun startRemote(tv: SavedTv) {
         stopRemote()
+        _connection.value = ConnectionState.Connecting
         remoteJob = viewModelScope.launch {
             repo.setLastHost(tv.host)
             val client = RemoteClient(tv.host, identities.get(), Build.MODEL, Build.MANUFACTURER)

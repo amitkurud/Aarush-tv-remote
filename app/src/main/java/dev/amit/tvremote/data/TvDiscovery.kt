@@ -20,6 +20,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 data class DiscoveredTv(val name: String, val host: String)
 
+class DiscoveryFailedException(val errorCode: Int) : Exception("Network discovery failed (error $errorCode)")
+
 /** Browses mDNS for Android TVs that expose the remote protocol. */
 class TvDiscovery(private val context: Context) {
     private val nsd = context.getSystemService(NsdManager::class.java)
@@ -45,7 +47,9 @@ class TvDiscovery(private val context: Context) {
             }
             override fun onDiscoveryStarted(serviceType: String) = Unit
             override fun onDiscoveryStopped(serviceType: String) = Unit
-            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) = Unit
+            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                close(DiscoveryFailedException(errorCode))
+            }
             override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) = Unit
         }
         nsd.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)

@@ -25,6 +25,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -44,10 +45,10 @@ import dev.amit.tvremote.protocol.PairingSecret
 @Composable
 fun PairingScreen(vm: AppViewModel, tv: SavedTv) {
     val state by vm.pairing.collectAsStateWithLifecycle()
-    var code by remember { mutableStateOf("") }
+    var code by rememberSaveable { mutableStateOf("") }
     val focus = remember { FocusRequester() }
 
-    LaunchedEffect(tv.host) { vm.startPairing(tv) }
+    LaunchedEffect(tv.host) { vm.ensurePairing(tv) }
     BackHandler { vm.backToList() }
 
     Scaffold(topBar = {
@@ -75,7 +76,7 @@ fun PairingScreen(vm: AppViewModel, tv: SavedTv) {
                     LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
                     Text("Enter the code shown on your TV", style = MaterialTheme.typography.titleMedium)
                     val normalized = PairingSecret.normalizeCode(code)
-                    val submit = { if (normalized != null) vm.submitCode(tv, normalized) }
+                    val submit = { if (normalized != null && state != PairingUi.Submitting) vm.submitCode(tv, normalized) }
                     OutlinedTextField(
                         value = code,
                         onValueChange = { v -> code = v.uppercase().filter { it.isLetterOrDigit() }.take(6) },
@@ -86,7 +87,7 @@ fun PairingScreen(vm: AppViewModel, tv: SavedTv) {
                         isError = state == PairingUi.InvalidCode || (code.length == 6 && normalized == null),
                         supportingText = {
                             when {
-                                state == PairingUi.InvalidCode -> Text("That code doesn't match. Check the TV and try again.")
+                                state == PairingUi.InvalidCode -> Text("That code doesn't match. Enter the code the TV is showing now.")
                                 code.length == 6 && normalized == null -> Text("Codes use only 0–9 and A–F.")
                             }
                         },

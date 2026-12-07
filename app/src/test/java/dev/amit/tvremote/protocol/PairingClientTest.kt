@@ -99,7 +99,7 @@ class PairingClientTest {
         }
     }
 
-    @Test fun pairing_reportsErrorWhenTvRejectsSecret() = runBlocking<Unit> {
+    @Test fun pairing_tvRejectingSecret_isInvalidCode() = runBlocking<Unit> {
         val received = Collections.synchronizedList(mutableListOf<PairingMessage>())
         val (code, _) = validCode()
         FakeTlsServer(handler = tvHandshake(received) {
@@ -109,7 +109,7 @@ class PairingClientTest {
             pc.start()
             val result = pc.finish(code)
             pc.close()
-            assertTrue(result is PairingResult.Error)
+            assertEquals(PairingResult.InvalidCode, result)
         }
     }
 

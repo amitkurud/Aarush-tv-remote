@@ -19,7 +19,10 @@ sealed interface PairingResult {
     data class Error(val message: String) : PairingResult
 }
 
-class PairingException(message: String, cause: Throwable? = null) : IOException(message, cause)
+open class PairingException(message: String, cause: Throwable? = null) : IOException(message, cause)
+
+/** The TV answered with a non-OK status. */
+class PairingStatusException(val status: PairingMessage.Status) : PairingException("TV replied $status")
 
 /**
  * Pairs with a TV on port 6467. [start] makes the TV show a 6-character code;
@@ -66,10 +69,17 @@ class PairingClient(
                 ?: return@withContext PairingResult.InvalidCode
             val reply = exchange(base().setSecret(Secret.newBuilder().setSecret(ByteString.copyFrom(secret))))
             if (reply.hasSecretAck()) PairingResult.Success else PairingResult.Error("TV did not acknowledge the code")
+        } catch (e: PairingStatusException) {
+            // The check byte catches most typos; the TV catches the rest (1 in 256).
+            if (e.status == PairingMessage.Status.STATUS_BAD_SECRET) { close(); PairingResult.InvalidCode }
+            else PairingResult.Error(e.message ?: "Pairing failed")
         } catch (e: IOException) {
             PairingResult.Error(e.message ?: "Pairing failed")
         }
     }
+
+    /** False once the session has ended (e.g. the TV rejected the code); call [start] for a new code. */
+    val isOpen: Boolean get() = socket?.isClosed == false
 
     fun close() {
         runCatching { socket?.close() }
@@ -83,7 +93,7 @@ class PairingClient(
         val reply = PairingMessage.parseDelimitedFrom(s.inputStream)
             ?: throw PairingException("TV closed the connection")
         if (reply.status != PairingMessage.Status.STATUS_OK) {
-            throw PairingException("TV replied ${reply.status}")
+            throw PairingStatusException(reply.status)
         }
         return reply
     }

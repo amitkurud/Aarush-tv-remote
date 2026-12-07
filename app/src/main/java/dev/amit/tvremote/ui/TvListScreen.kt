@@ -51,6 +51,7 @@ internal fun isValidIpv4(s: String): Boolean =
 fun TvListScreen(vm: AppViewModel) {
     val saved by vm.savedTvs.collectAsStateWithLifecycle()
     val discovered by vm.discoveredTvs.collectAsStateWithLifecycle()
+    val discoveryFailed by vm.discoveryFailed.collectAsStateWithLifecycle()
     var showAdd by remember { mutableStateOf(false) }
 
     DisposableEffect(Unit) {
@@ -85,10 +86,24 @@ fun TvListScreen(vm: AppViewModel) {
             item {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     SectionTitle("On this network")
-                    CircularProgressIndicator(Modifier.padding(start = 12.dp).size(14.dp), strokeWidth = 2.dp)
+                    if (!discoveryFailed) {
+                        CircularProgressIndicator(Modifier.padding(start = 12.dp).size(14.dp), strokeWidth = 2.dp)
+                    }
                 }
             }
-            if (newOnes.isEmpty()) {
+            if (discoveryFailed) {
+                item {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "Couldn't search the network. You can still add your TV by IP.",
+                            modifier = Modifier.weight(1f),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                        TextButton(onClick = vm::retryDiscovery) { Text("Retry") }
+                    }
+                }
+            } else if (newOnes.isEmpty()) {
                 item {
                     Text(
                         "Searching… Make sure your phone and TV are on the same Wi‑Fi.",
