@@ -57,7 +57,7 @@ A TLS failure on 6466 means the pairing is gone, and the app sends you back to p
 - Protobuf‑lite with the Gradle protobuf plugin, and the `.proto` files written in the repo.
 - Coroutines and a plain socket layer, with no networking library.
 - DataStore for saved TVs. Gradle wrapper and version catalog.
-- Package `dev.amit.tvremote` (rename freely).
+- Package `com.indi3d.tvremote`.
 
 ## Screens
 1. **TV list:** discovered and saved TVs, plus "Add by IP".

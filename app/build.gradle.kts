@@ -5,13 +5,13 @@ plugins {
 }
 
 android {
-    namespace = "dev.amit.tvremote"
+    namespace = "com.indi3d.tvremote"
     compileSdk {
         version = release(37) { minorApiLevel = 1 }
     }
 
     defaultConfig {
-        applicationId = "dev.amit.tvremote"
+        applicationId = "com.indi3d.tvremote"
         minSdk = 26
         targetSdk = 36
         // CI passes these from the release tag; local builds fall back to 1 / 1.0.0-dev.

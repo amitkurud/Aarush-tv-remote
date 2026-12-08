@@ -6,3 +6,7 @@ local.properties
 *.iml
 .superpowers/
 .kotlin/
+
+# Signing keys — never commit
+*.jks
+*.keystore

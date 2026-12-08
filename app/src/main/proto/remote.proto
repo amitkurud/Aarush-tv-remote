@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package tvremote.remote;
 
-option java_package = "dev.amit.tvremote.proto";
+option java_package = "com.indi3d.tvremote.proto";
 option java_outer_classname = "Remote";
 
 message RemoteMessage {
