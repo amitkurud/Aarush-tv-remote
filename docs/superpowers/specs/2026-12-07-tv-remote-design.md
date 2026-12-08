@@ -12,9 +12,11 @@ replacing the physical remote. Pair once, then it just works.
 - Long‑press on a D‑pad key repeats it, like a real remote.
 - Reconnect by itself when the app comes back to the foreground or the connection drops.
 - Remember several TVs and let you switch between them.
+- Type on the TV (added 2026-12-08): a keyboard sheet mirrors typed text into the TV's focused text field
+  (RemoteImeBatchEdit inserts, KEYCODE_DEL for deletions, Enter to submit). It opens automatically when
+  the TV requests a keyboard (RemoteImeShowRequest).
 
 ## Non-goals (v1)
-- Typing text into TV search boxes (keyboard/IME sync). This can come in v2.
 - Voice search, touchpad/mouse mode, casting.
 - iOS, a Play Store release, home‑screen widgets.
 

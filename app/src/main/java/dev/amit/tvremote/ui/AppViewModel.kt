@@ -2,6 +2,7 @@ package dev.amit.tvremote.ui
 
 import android.app.Application
 import android.os.Build
+import android.view.KeyEvent
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.amit.tvremote.data.DiscoveredTv
@@ -15,12 +16,17 @@ import dev.amit.tvremote.protocol.Direction
 import dev.amit.tvremote.protocol.PairingClient
 import dev.amit.tvremote.protocol.PairingResult
 import dev.amit.tvremote.protocol.RemoteClient
+import dev.amit.tvremote.protocol.TextField
 import dev.amit.tvremote.protocol.TvStatus
 import java.io.IOException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -179,6 +185,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _tvStatus = MutableStateFlow(TvStatus())
     val tvStatus: StateFlow<TvStatus> = _tvStatus.asStateFlow()
 
+    private val _textField = MutableStateFlow<TextField?>(null)
+    /** The TV's focused text field, if it has reported one. */
+    val textField: StateFlow<TextField?> = _textField.asStateFlow()
+    private val _keyboardRequests = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+    /** Emits when the TV asks for a keyboard, so the UI can open one. */
+    val keyboardRequests: SharedFlow<Unit> = _keyboardRequests.asSharedFlow()
+
     private var remote: RemoteClient? = null
     private var remoteJob: Job? = null
     private val hold = HoldKeyController(viewModelScope) { key, dir -> remote?.sendKey(key, dir) }
@@ -193,6 +206,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             remote = client
             val mirror = launch { client.state.collect { _connection.value = it } }
             val status = launch { client.tv.collect { _tvStatus.value = it } }
+            val field = launch { client.textField.collect { _textField.value = it } }
+            val kb = launch { client.keyboardRequests.drop(1).collect { _keyboardRequests.tryEmit(Unit) } }
             var attempt = 0
             try {
                 while (isActive) {
@@ -211,7 +226,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     delay(Backoff.delayMs(attempt++))
                 }
             } finally {
-                mirror.cancel(); status.cancel()
+                mirror.cancel(); status.cancel(); field.cancel(); kb.cancel()
                 client.close()
                 if (remote === client) remote = null
             }
@@ -226,6 +241,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun tap(key: Int) = remote?.sendKey(key, Direction.SHORT)
+
+    /** Mirrors a change in the phone's text box onto the TV: backspaces for removed text, then the new text. */
+    fun typeText(old: String, new: String) {
+        val client = remote ?: return
+        val edit = textEdit(old, new)
+        repeat(edit.deleteCount) { client.sendKey(KeyEvent.KEYCODE_DEL) }
+        client.sendText(edit.insert)
+    }
+
+    /** Presses Enter on the TV, e.g. to run a search. */
+    fun submitText() = remote?.sendKey(KeyEvent.KEYCODE_ENTER)
     fun press(key: Int) = hold.press(key)
     fun release(key: Int) = hold.release(key)
     fun cancelPress() = hold.cancelAll()

@@ -3,6 +3,9 @@ package dev.amit.tvremote.protocol
 import dev.amit.tvremote.proto.Remote.RemoteConfigure
 import dev.amit.tvremote.proto.Remote.RemoteDeviceInfo
 import dev.amit.tvremote.proto.Remote.RemoteDirection
+import dev.amit.tvremote.proto.Remote.RemoteEditInfo
+import dev.amit.tvremote.proto.Remote.RemoteImeBatchEdit
+import dev.amit.tvremote.proto.Remote.RemoteImeObject
 import dev.amit.tvremote.proto.Remote.RemoteKeyInject
 import dev.amit.tvremote.proto.Remote.RemoteMessage
 import dev.amit.tvremote.proto.Remote.RemotePingResponse
@@ -42,6 +45,9 @@ data class TvStatus(
     val muted: Boolean? = null,
 )
 
+/** The TV's currently focused text field, as last reported by the TV. */
+data class TextField(val value: String, val label: String)
+
 enum class Direction(internal val proto: RemoteDirection) {
     SHORT(RemoteDirection.SHORT),
     START_LONG(RemoteDirection.START_LONG),
@@ -65,6 +71,18 @@ class RemoteClient(
 
     private val _tv = MutableStateFlow(TvStatus())
     val tv: StateFlow<TvStatus> = _tv.asStateFlow()
+
+    private val _textField = MutableStateFlow<TextField?>(null)
+    /** The focused text field on the TV, or null if none has been reported on this connection. */
+    val textField: StateFlow<TextField?> = _textField.asStateFlow()
+
+    private val _keyboardRequests = MutableStateFlow(0)
+    /** Increments each time the TV asks for a keyboard (a text field wants input). */
+    val keyboardRequests: StateFlow<Int> = _keyboardRequests.asStateFlow()
+
+    // Counters identifying the focused field; the TV ignores edits that don't carry the current ones.
+    @Volatile private var imeCounter = 0
+    @Volatile private var fieldCounter = 0
 
     // Socket errors are handled where they occur; this is a backstop so nothing can crash the app.
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, _ -> })
@@ -123,6 +141,9 @@ class RemoteClient(
     }
 
     private fun startSession(session: Session) {
+        imeCounter = 0
+        fieldCounter = 0
+        _textField.value = null
         current = session
         session.writer = scope.launch {
             try {
@@ -181,6 +202,20 @@ class RemoteClient(
         }
     }
 
+    /** Types [text] into the focused TV text field at the cursor. */
+    fun sendText(text: String) {
+        if (text.isEmpty()) return
+        val len = text.length
+        current?.outbox?.trySend(RemoteMessage.newBuilder().setRemoteImeBatchEdit(
+            RemoteImeBatchEdit.newBuilder()
+                .setImeCounter(imeCounter)
+                .setFieldCounter(fieldCounter)
+                .addEditInfo(RemoteEditInfo.newBuilder()
+                    .setInsert(1)
+                    .setTextFieldStatus(RemoteImeObject.newBuilder().setStart(len).setEnd(len).setValue(text))))
+            .build())
+    }
+
     fun sendKey(keyCode: Int, direction: Direction = Direction.SHORT) {
         current?.outbox?.trySend(RemoteMessage.newBuilder()
             .setRemoteKeyInject(RemoteKeyInject.newBuilder().setKeyCode(keyCode).setDirection(direction.proto))
@@ -231,6 +266,22 @@ class RemoteClient(
             msg.hasRemotePingRequest() -> reply(RemoteMessage.newBuilder()
                 .setRemotePingResponse(RemotePingResponse.newBuilder().setVal1(msg.remotePingRequest.val1)))
             msg.hasRemoteStart() -> _tv.update { it.copy(isOn = msg.remoteStart.started) }
+            msg.hasRemoteImeKeyInject() -> msg.remoteImeKeyInject.let { inject ->
+                imeCounter = inject.appInfo.counter
+                fieldCounter = inject.textFieldStatus.counterField
+                _textField.value = TextField(inject.textFieldStatus.value, inject.textFieldStatus.label)
+            }
+            msg.hasRemoteImeShowRequest() -> {
+                if (msg.remoteImeShowRequest.hasRemoteTextFieldStatus()) {
+                    fieldCounter = msg.remoteImeShowRequest.remoteTextFieldStatus.counterField
+                }
+                _keyboardRequests.update { it + 1 }
+            }
+            msg.hasRemoteImeBatchEdit() -> msg.remoteImeBatchEdit.let { edit ->
+                // The TV echoes edits; adopt its counters if it never sent them in a key inject.
+                if (imeCounter == 0) imeCounter = edit.imeCounter
+                if (fieldCounter == 0) fieldCounter = edit.fieldCounter
+            }
             msg.hasRemoteSetVolumeLevel() -> msg.remoteSetVolumeLevel.let { v ->
                 _tv.update { it.copy(volume = v.volumeLevel, volumeMax = v.volumeMax, muted = v.volumeMuted) }
             }
@@ -250,9 +301,9 @@ class RemoteClient(
         private const val REJECTIONS_BEFORE_REPAIR = 3
         /**
          * Feature bits we support, negotiated (AND) with the TV's in RemoteConfigure.code1:
-         * PING 1, KEY 2, POWER 32, VOLUME 64, APP_LINK 512. IME (4) and VOICE (8) are not implemented.
+         * PING 1, KEY 2, IME 4, POWER 32, VOLUME 64, APP_LINK 512. VOICE (8) is not implemented.
          */
-        private const val OUR_FEATURES = 1 or 2 or 32 or 64 or 512
+        private const val OUR_FEATURES = 1 or 2 or 4 or 32 or 64 or 512
         private const val PACKAGE_NAME = "dev.amit.tvremote"
         private const val APP_VERSION = "1.0.0"
     }

@@ -24,6 +24,7 @@ import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.filled.FastForward
 import androidx.compose.material.icons.filled.FastRewind
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.filled.KeyboardArrowRight
@@ -41,7 +42,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -62,6 +67,9 @@ import dev.amit.tvremote.protocol.ConnectionState
 fun RemoteScreen(vm: AppViewModel, tv: SavedTv) {
     val connection by vm.connection.collectAsStateWithLifecycle()
     val status by vm.tvStatus.collectAsStateWithLifecycle()
+    val tvField by vm.textField.collectAsStateWithLifecycle()
+    var showKeyboard by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(Unit) { vm.keyboardRequests.collect { showKeyboard = true } }
 
     // Connect while visible; disconnect (and release any held key) when backgrounded.
     LifecycleStartEffect(tv.host) {
@@ -91,6 +99,9 @@ fun RemoteScreen(vm: AppViewModel, tv: SavedTv) {
                 }
             },
             navigationIcon = { IconButton(onClick = vm::backToList) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "TVs") } },
+            actions = {
+                IconButton(onClick = { showKeyboard = true }) { Icon(Icons.Default.Keyboard, "Keyboard") }
+            },
         )
     }) { pad ->
         Column(
@@ -117,11 +128,21 @@ fun RemoteScreen(vm: AppViewModel, tv: SavedTv) {
             }
 
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                RoundKey(Icons.Default.Keyboard, "Keyboard") { showKeyboard = true }
                 RoundKey(Icons.Default.FastRewind, "Rewind") { vm.tap(KeyEvent.KEYCODE_MEDIA_REWIND) }
                 RoundKey(Icons.Default.PlayArrow, "Play/Pause", size = 64.dp) { vm.tap(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) }
                 RoundKey(Icons.Default.FastForward, "Fast forward") { vm.tap(KeyEvent.KEYCODE_MEDIA_FAST_FORWARD) }
             }
         }
+    }
+
+    if (showKeyboard) {
+        KeyboardSheet(
+            tvField = tvField,
+            onType = vm::typeText,
+            onSubmit = vm::submitText,
+            onDismiss = { showKeyboard = false },
+        )
     }
 }
 

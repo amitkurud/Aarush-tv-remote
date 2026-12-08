@@ -51,12 +51,12 @@ class RemoteClientTest {
             rc.connect()
             rc.awaitState { it == ConnectionState.Connected }
             val (conf, active) = replies.poll(5, TimeUnit.SECONDS)!!
-            // ours = PING|KEY|POWER|VOLUME|APP_LINK = 611; TV offers 639 (bits 0-6 + 9) → 611
-            assertEquals(611, conf.remoteConfigure.code1)
+            // ours = PING|KEY|IME|POWER|VOLUME|APP_LINK = 615; TV offers 639 (bits 0-6 + 9) → 615
+            assertEquals(615, conf.remoteConfigure.code1)
             assertEquals("Pixel", conf.remoteConfigure.deviceInfo.model)
             assertEquals("Google", conf.remoteConfigure.deviceInfo.vendor)
             assertEquals("dev.amit.tvremote", conf.remoteConfigure.deviceInfo.packageName)
-            assertEquals(611, active.remoteSetActive.active)
+            assertEquals(615, active.remoteSetActive.active)
             rc.disconnect()
         }
     }
@@ -253,6 +253,66 @@ class RemoteClientTest {
             rc.awaitState { it == ConnectionState.Connected }
             Thread.sleep(700)
             assertEquals(ConnectionState.Connected, rc.state.value)
+            rc.close()
+        }
+    }
+
+    private fun imeFocus(counter: Int, field: Int, value: String, label: String = "Search") =
+        RemoteMessage.newBuilder().setRemoteImeKeyInject(
+            dev.amit.tvremote.proto.Remote.RemoteImeKeyInject.newBuilder()
+                .setAppInfo(dev.amit.tvremote.proto.Remote.RemoteAppInfo.newBuilder().setCounter(counter))
+                .setTextFieldStatus(dev.amit.tvremote.proto.Remote.RemoteTextFieldStatus.newBuilder()
+                    .setCounterField(field).setValue(value).setLabel(label))).build()
+
+    @Test fun sendText_usesCountersFromFocusedField() = runBlocking<Unit> {
+        val got = LinkedBlockingQueue<RemoteMessage>()
+        FakeTlsServer { s ->
+            val tv = Tv(s); tv.handshake()
+            tv.send(imeFocus(counter = 5, field = 7, value = ""))
+            got.put(tv.read())
+        }.use { server ->
+            val rc = client(server.port)
+            rc.connect()
+            withTimeout(5_000) { rc.textField.first { it != null } }
+            rc.sendText("hi")
+            val edit = got.poll(5, TimeUnit.SECONDS)!!.remoteImeBatchEdit
+            assertEquals(5, edit.imeCounter)
+            assertEquals(7, edit.fieldCounter)
+            assertEquals(1, edit.editInfoCount)
+            assertEquals(1, edit.getEditInfo(0).insert)
+            assertEquals("hi", edit.getEditInfo(0).textFieldStatus.value)
+            assertEquals(2, edit.getEditInfo(0).textFieldStatus.start)
+            assertEquals(2, edit.getEditInfo(0).textFieldStatus.end)
+            rc.close()
+        }
+    }
+
+    @Test fun focusedTextField_isReported() = runBlocking<Unit> {
+        FakeTlsServer { s ->
+            val tv = Tv(s); tv.handshake()
+            tv.send(imeFocus(counter = 1, field = 2, value = "star", label = "Search YouTube"))
+            Thread.sleep(500)
+        }.use { server ->
+            val rc = client(server.port)
+            rc.connect()
+            val field = withTimeout(5_000) { rc.textField.first { it != null } }!!
+            assertEquals("star", field.value)
+            assertEquals("Search YouTube", field.label)
+            rc.close()
+        }
+    }
+
+    @Test fun imeShowRequest_raisesKeyboardRequest() = runBlocking<Unit> {
+        FakeTlsServer { s ->
+            val tv = Tv(s); tv.handshake()
+            tv.send(RemoteMessage.newBuilder().setRemoteImeShowRequest(
+                dev.amit.tvremote.proto.Remote.RemoteImeShowRequest.newBuilder().setRemoteTextFieldStatus(
+                    dev.amit.tvremote.proto.Remote.RemoteTextFieldStatus.newBuilder().setCounterField(9))).build())
+            Thread.sleep(500)
+        }.use { server ->
+            val rc = client(server.port)
+            rc.connect()
+            withTimeout(5_000) { rc.keyboardRequests.first { it > 0 } }
             rc.close()
         }
     }
